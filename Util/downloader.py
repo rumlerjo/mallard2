@@ -1,5 +1,6 @@
 import os
 import asyncio
+import json
 from yt_dlp import YoutubeDL
 from typing import Tuple, Callable, Optional
 from dataclasses import dataclass
@@ -93,7 +94,8 @@ class AsyncVideoProcessor:
         """
         def extract_helper():
             ydl_opts = {
-                "format": "mp4/bestvideo+bestaudio",
+                "format": "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+                "format_sort": ["vcodec:h264", "acodec:m4a", "ext:mp4"],
                 "skip_download": True,
                 "quiet": True,
                 "ffmpeg_location": self.ffmpeg
@@ -154,12 +156,15 @@ class AsyncVideoProcessor:
 
         ydl_opts = {
             "outtmpl": os.path.join(output_dir, "%(title)s.%(ext)s"),
-            "format": "mp4/bestvideo+bestaudio",
+            "format": "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "format_sort": ["vcodec:h264", "acodec:m4a", "ext:mp4"],
             "merge_output_format": "mp4",
+            "postprocessor_args": {
+                "merger": ["-movflags", "+faststart"]
+            },
             "quiet": True,
             "ffmpeg_location": self.ffmpeg
         }
-
         # Safely resolve cookie path
         base_dir = os.path.dirname(os.path.abspath(__file__))
         cookie_path = os.path.join(base_dir, "Cookies", "cookies.txt")
@@ -245,9 +250,86 @@ class AsyncVideoProcessor:
         return output_path
 
 
+    async def get_media_info(self) -> dict:
+        """
+        Runs ffprobe to inspect stream codecs, pixel format, and duration.
+        """
+        if not self.filepath or not os.path.exists(self.filepath):
+            raise FileNotFoundError(f"Video file not found: {self.filepath}")
+
+        process = await asyncio.create_subprocess_exec(
+            self.ffprobe,
+            "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,pix_fmt:format=duration",
+            "-of", "json",
+            self.filepath,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            raise RuntimeError(f"ffprobe failed:\n{stderr.decode(errors='ignore')}")
+
+        return json.loads(stdout.decode(errors="ignore"))
+
+
+    async def ensure_apple_compatible(self) -> str:
+        """
+        Ensures the video is encoded with H.264 (yuv420p) and AAC audio with faststart enabled
+        so that Apple devices (iOS Discord, QuickTime, macOS Safari) can play it natively.
+        Only transcodes streams that are incompatible to preserve quality and speed.
+        
+        :return: Path to the compatible video file.
+        """
+        if not self.filepath or not os.path.exists(self.filepath):
+            raise FileNotFoundError(f"Video file not found: {self.filepath}")
+
+        info = await self.get_media_info()
+        streams = info.get("streams", [])
+
+        video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+        audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+        vcodec = video_stream.get("codec_name") if video_stream else None
+        pix_fmt = video_stream.get("pix_fmt") if video_stream else None
+        acodec = audio_stream.get("codec_name") if audio_stream else None
+
+        # Apple strictly requires H.264, yuv420p, AAC audio in an MP4 container with faststart
+        is_video_compatible = (vcodec == "h264" and pix_fmt == "yuv420p")
+        is_audio_compatible = (audio_stream is None or acodec == "aac")
+
+        base, _ = os.path.splitext(self.filepath)
+        output_path = f"{base}_compat.mp4"
+
+        ffmpeg_args = ["-y", "-i", self.filepath]
+
+        if is_video_compatible:
+            ffmpeg_args.extend(["-c:v", "copy"])
+        else:
+            ffmpeg_args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "23"])
+
+        if audio_stream:
+            if is_audio_compatible:
+                ffmpeg_args.extend(["-c:a", "copy"])
+            else:
+                ffmpeg_args.extend(["-c:a", "aac", "-b:a", "128k"])
+        else:
+            ffmpeg_args.append("-an")
+
+        ffmpeg_args.extend(["-movflags", "+faststart", output_path])
+
+        await self._run_ffmpeg(*ffmpeg_args)
+
+        self.cleanup_file()
+        self.filepath = output_path
+        return output_path
+
+
     async def compress_to_size(self, target_mb: float) -> str:
         """
-        Compresses processed file to a target size
+        Compresses processed file to a target size while maintaining Apple device compatibility
+        (H.264 yuv420p, AAC audio, +faststart).
         
         :param target_mb: Target compressed size in megabytes
         :return: Filepath of compressed file
@@ -255,39 +337,59 @@ class AsyncVideoProcessor:
         if not self.filepath:
             raise ValueError("No file to compress.")
 
-        if os.path.exists(self.filepath):
+        if not os.path.exists(self.filepath):
+            raise FileNotFoundError(f"Video file not found: {self.filepath}")
+
+        info = await self.get_media_info()
+        duration_val = info.get("format", {}).get("duration")
+        duration = float(duration_val) if duration_val else 0.0
+
+        if duration <= 0:
             duration = await self._run_ffprobe(
                 "-v", "error",
                 "-show_entries", "format=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1",
                 self.filepath
             )
-        else:
-            raise FileNotFoundError(f"Video file not found: {self.filepath}")
 
-        target_bytes = target_mb * 1024**2
+        duration = max(1.0, duration)
+
+        streams = info.get("streams", [])
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+
+        # Target 95% of target_mb to prevent slightly exceeding Discord's strict limit due to container overhead
+        target_bytes = (target_mb * 0.95) * 1024**2
         
-        # calculate overall bitrate, then subtract standard audio bitrate (e.g. 128kbps)
-        # to ensure the final file doesn't slightly overshoot the limit.
+        audio_bitrate = 128000 if has_audio else 0
         overall_target_bitrate = (target_bytes * 8) / duration
-        audio_bitrate = 128000
         video_target_bitrate = overall_target_bitrate - audio_bitrate
         
         # ensure bitrate doesn't dip below a baseline to prevent complete failure
         video_target_bitrate = max(100000, video_target_bitrate) 
         target_bitrate_k = int(video_target_bitrate / 1000)
 
-        base, ext = os.path.splitext(self.filepath)
-        output_path = f"{base}_compressed{ext}"
+        base, _ = os.path.splitext(self.filepath)
+        output_path = f"{base}_compressed.mp4"
 
-        await self._run_ffmpeg(
+        ffmpeg_args = [
             "-y",
             "-i", self.filepath,
+            "-c:v", "libx264",
+            "-pix_fmt", "yuv420p",
+            "-preset", "fast",
             "-b:v", f"{target_bitrate_k}k",
-            "-b:a", "128k", # Force audio bitrate consistency
-            "-bufsize", f"{target_bitrate_k * 2}k", # Standard ffmpeg practice
-            output_path
-        )
+            "-maxrate", f"{target_bitrate_k}k",
+            "-bufsize", f"{target_bitrate_k * 2}k",
+        ]
+
+        if has_audio:
+            ffmpeg_args.extend(["-c:a", "aac", "-b:a", "128k"])
+        else:
+            ffmpeg_args.append("-an")
+
+        ffmpeg_args.extend(["-movflags", "+faststart", output_path])
+
+        await self._run_ffmpeg(*ffmpeg_args)
 
         self.cleanup_file()
 
@@ -455,13 +557,17 @@ class VideoProcessingQueue:
             path = await processor.convert_to_mp3()
         elif job.to_gif:
             path = await processor.convert_to_gif()
-
-        # Re-check size after format conversion
-        if job.target_mb and job.target_mb < processor.get_filesize():
-            # Don't try to compress GIFs or MP3s using standard video bitrates
-            if not job.to_mp3 and not job.to_gif:
+        else:
+            # Video pipeline: ensure Apple/Discord compatibility (H.264, yuv420p, AAC, +faststart)
+            if job.target_mb and job.target_mb < processor.get_filesize():
                 path = await processor.compress_to_size(job.target_mb)
                 compressed = True
+            else:
+                path = await processor.ensure_apple_compatible()
+                # If transcoding pushed file size over target, compress to size
+                if job.target_mb and job.target_mb < processor.get_filesize():
+                    path = await processor.compress_to_size(job.target_mb)
+                    compressed = True
 
         if job.complete_callback:
             await job.complete_callback(path, compressed, job.interaction)
