@@ -253,8 +253,7 @@ class SelectableRoleCommands(Cog):
     selectable_role = app_commands.Group(
         name="selectable-role",
         description="Commands for role self service in guilds",
-        guild_only=True,
-        guild_ids=[351497847750787084]
+        guild_only=True
     )
 
 

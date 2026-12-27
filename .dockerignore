@@ -1,0 +1,17 @@
+.git
+.gitignore
+.vscode
+.DS_Store
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.env
+token.txt
+mallard/
+VideoDownloads/
+Util/VideoDownloads/
+Util/Cookies/
+Util/ffmpeg*
+Util/ffplay*
+Util/ffprobe*

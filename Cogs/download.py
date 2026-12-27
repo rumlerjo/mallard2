@@ -48,9 +48,8 @@ class Download(Cog):
         await bot_user.save()
 
         async def on_complete(filepath: str, compressed: bool, cb_interaction: Interaction) -> None:
-            result_file = open(filepath, "rb")
-            file_bytes = result_file.read()
-            result_file.close()
+            with open(filepath, "rb") as result_file:
+                file_bytes = result_file.read()
             file_to_send = File(BytesIO(file_bytes), "result.mp4")
 
             await cb_interaction.followup.send(f"Here is your video.{' It had to be compressed to meet upload limits.' if compressed else ''} Quack.", file=file_to_send, ephemeral=hidden)

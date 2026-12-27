@@ -1,3 +1,4 @@
+import os
 from discord import Intents, SelectOption
 from discord.ext.commands import Bot
 from pymongo import AsyncMongoClient
@@ -11,7 +12,8 @@ class Mallard(Bot):
         dummy_options = [SelectOption(label="Loading", value="0")]
         self.add_view(PersistentRoleView(options=dummy_options))
 
-        db = AsyncMongoClient("mongodb://localhost:27017/mallard")
+        mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017/mallard")
+        db = AsyncMongoClient(mongo_uri)
         await init_beanie(database=db.mallard, document_models=model_list)
 
         for cog in cog_list:
@@ -22,4 +24,9 @@ intents.message_content = True
 
 bot = Mallard(command_prefix="^", intents=intents)
 
-bot.run(open("./token.txt").read())
+token = os.getenv("DISCORD_TOKEN")
+if not token:
+    with open("./token.txt", "r", encoding="utf-8") as f:
+        token = f.read().strip()
+
+bot.run(token)
