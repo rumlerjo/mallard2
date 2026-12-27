@@ -17,16 +17,37 @@ services:
         max-file: "3"
 
   mallard:
+    image: ghcr.io/rumlerjo/mallard2:latest
     build: .
     restart: unless-stopped
     depends_on:
       mongo:
         condition: service_healthy
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
     environment:
       MONGO_URI: mongodb://mongo:27017/mallard
     volumes:
       - ./token.txt:/app/token.txt:ro
       - ./Util/Cookies:/app/Util/Cookies:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  watchtower:
+    image: nickfedor/watchtower:latest
+    restart: unless-stopped
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_POLL_INTERVAL: "300"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # If your GitHub repo/GHCR package is private, run `docker login ghcr.io`
+      # on the CT and uncomment the line below:
+      # - /root/.docker/config.json:/config.json:ro
     logging:
       driver: json-file
       options:
